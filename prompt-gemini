@@ -1,0 +1,67 @@
+Aquí tienes el prompt listo para copiar y reutilizar (sin incluir la API key real por seguridad):
+
+```markdown
+Migra el proyecto del proveedor local de Ollama a un gateway LLM compatible con OpenAI Chat Completions (`LLM_PROVIDER=openai`) manteniendo compatibilidad hacia atrás con Ollama, corrigiendo todos los puntos donde el cliente o el protocolo fallan con un gateway externo y verificando la conexión real.
+
+### 1. Configuración y variables de entorno (`.env` y `app/Config/configuracion.py`)
+- En `.env`, habilita el proveedor externo compatible con OpenAI:
+  ```dotenv
+  LLM_PROVIDER=openai
+  LLM_API_BASE=https://genailab.tcs.in/v1
+  LLM_API_KEY=<TU_API_KEY>
+  LLM_MODEL=azure/genailab-maas-gpt-4.1-mini
+  ```
+  (Conserva `OLLAMA_HOST` y `OLLAMA_MODEL` como respaldo para poder volver a local cambiando `LLM_PROVIDER=ollama`.)
+- En `app/Config/configuracion.py`:
+  - Define `PROVEEDORES_GATEWAY = ("openai", "gateway", "openai-compatible")` y `es_proveedor_gateway() -> bool`.
+  - Agrega `obtener_ssl_verify() -> ssl.SSLContext | bool` que lea `LLM_SSL_VERIFY` (opcional) y por defecto retorne `ssl.create_default_context()` para usar el almacén de certificados del sistema operativo (necesario en redes corporativas Windows donde `certifi` falla con `SSL: CERTIFICATE_VERIFY_FAILED`), permitiendo además ruta a un CA bundle o `false` explícito.
+
+### 2. Adaptador del gateway y ciclo de vida del cliente (`app/Services/cliente_ollama.py`)
+- En `ClienteGateway`:
+  - Inicializa `httpx.Client` con `timeout`, `verify=obtener_ssl_verify()` y `limits=Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=60)`.
+  - En `chat(stream=False, **parametros)`:
+    - Elimina parámetros exclusivos de Ollama (`think`, `keep_alive`, `options`) y traduce `format` a `response_format` (`{"type": "json_object"}` para `"json"` o `{"type": "json_schema", "json_schema": {"name": "respuesta", "strict": False, "schema": formato}}`).
+    - Traduce `options` compatibles (`temperature`, `top_p`, `seed`) y mapea `num_predict` a `max_tokens`.
+    - Traduce cualquier respuesta HTTP de error (4xx/5xx, tanto en modo normal como streaming leyendo el cuerpo con `response.read()`) a `ollama.ResponseError(mensaje, status_code=response.status_code)` para que todos los manejadores `except ResponseError` existentes en agentes y API funcionen sin cambios.
+    - Valida que `choices` no esté vacío en respuestas normales y, en streaming SSE, ignora líneas vacías y chunks con `"choices": []` (evitando `IndexError` en frames de filtros de contenido o `usage` de Azure/OpenAI).
+    - Propaga `usage.prompt_tokens` y `usage.completion_tokens` como `prompt_eval_count` y `eval_count`.
+- Crea utilidades compartidas:
+  - `crear_cliente_llm(timeout=None)` que seleccione `ClienteGateway` u `ollama.Client` según `es_proveedor_gateway()` (exigiendo `LLM_API_KEY` si usa gateway).
+  - `cerrar_cliente(cliente)` y `_registrar_cierre_cliente(cliente)` para cerrar correctamente tanto `ClienteGateway.close()` como `ollama.Client._client.close()` (evitando `AttributeError` en `atexit`).
+  - `reiniciar_cliente_ollama()` y detección de cambios en la configuración `(proveedor, base/host, api_key)` dentro de `obtener_cliente_ollama()` para recrear el singleton si cambian las variables de entorno.
+- En `solicitar_json`:
+  - Limpia bloques Markdown opcionales ```` ```json ... ``` ```` cuando el modelo envuelve la respuesta JSON completa.
+  - Conserva el registro de métricas en `logging.getLogger("uvicorn.error")` tanto para tiempos de Ollama (`ollama carga=...`) como para tokens del gateway (`llm gateway entrada=... salida=...`).
+
+### 3. Actualizar servicios, agentes y rutas que asumían Ollama local
+- `app/Services/servicio_ollama.py`:
+  - Reemplaza `Client(host=obtener_host(), timeout=self.timeout)` por `crear_cliente_llm(timeout=self.timeout)`.
+  - Reemplaza `self.cliente._client.close()` en `cerrar()` por `cerrar_cliente(self.cliente)`.
+- `app/agente_analista.py`:
+  - Actualiza `AgenteAnalistaOllama` para detectar `es_proveedor_gateway()`.
+  - Cuando usa gateway, omite `/api/tags`, envía peticiones a `{api_base}/chat/completions` con `Authorization: Bearer <LLM_API_KEY>`, `response_format={"type": "json_object"}` y `verify=obtener_ssl_verify()`, y lee `choices[0].message.content`.
+- `app/api.py`:
+  - Elimina el bloque de calentamiento roto en `lifespan` (`await asyncio.to_thread(calentar_modelo)` que lanzaba `NameError` al iniciar).
+- `app/api_factores.py`:
+  - En `_solicitar_propuesta`, maneja explícitamente `ResponseError` con códigos `401`/`403` devolviendo HTTP 502 con mensaje claro sobre credenciales (`LLM_API_KEY`) sin exponer la clave.
+
+### 4. Pruebas unitarias y verificación en vivo
+- Crea `tests/test_cliente_llm.py` cubriendo:
+  - Selección de proveedor (`ClienteGateway` vs `ollama.Client`) y validación de `LLM_API_KEY` obligatoria.
+  - Uso de `ClienteGateway` desde `ServicioOllama`.
+  - Recreación del cliente compartido al cambiar `LLM_PROVIDER`.
+  - Llamadas no-streaming con `json_schema`, limpieza de bloques ```` ```json ```` y eliminación de parámetros de Ollama.
+  - Streaming SSE con chunks `choices: []` vacíos y corte por `finish_reason="length"` (`LimiteRespuestaOllama`).
+  - Traducción de errores HTTP del gateway a `ollama.ResponseError`.
+  - Comportamiento de `obtener_ssl_verify()`.
+- En `tests/test_optimizacion_documentos.py`, fija `LLM_PROVIDER=ollama` explícitamente en `ClienteCompartidoTest` para que la prueba sea independiente de `.env`.
+- Ejecuta la suite de pruebas unitarias y realiza pruebas reales contra el gateway verificando:
+  1. `GET /v1/models` (HTTP 200 y modelo habilitado).
+  2. `solicitar_json` sin streaming y con streaming.
+  3. Un flujo real de `agente_estimacion.generar()` con `ejemplos/entrada_etapa1.json`.
+  4. Un bloque real de `ServicioOllama.analizar_bloque("requisitos", ...)`.
+  5. `AgenteAnalistaOllama.analizar_documento(...)`.
+
+### 5. Script de arranque (`start.ps1` y `start.bat`)
+- Crea `start.ps1` (y wrapper `start.bat`) que lea `.env`, detecte Python (`.venv` o sistema), verifique dependencias de `requirements.txt` (con opción `-InstallDeps`), ejecute un chequeo previo de conectividad al gateway `/models` (con opción `-CheckOnly` y `-SkipCheck`), inicie Uvicorn en el puerto configurado y soporte `-WithFrontend` para levantar el frontend hermano apuntando al puerto del backend mediante `VITE_API_BASE_URL`.
+```
